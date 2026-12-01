@@ -1,6 +1,7 @@
 package com.example.keepday.ui.share
 
 import android.graphics.Bitmap
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -71,6 +72,7 @@ fun DailyShareSheet(
     }
     var includeWeight by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
+    var statusNotice by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
 
     val snapshot = remember(habits, today, todayWeightKg, includeWeight) {
         ShareCardBuilder.build(
@@ -121,7 +123,10 @@ fun DailyShareSheet(
                     OptionChip(
                         label = option.label,
                         selected = option == cardTheme,
-                        onClick = { cardTheme = option }
+                        onClick = {
+                            cardTheme = option
+                            statusNotice = null
+                        }
                     )
                 }
                 if (todayWeightKg != null) {
@@ -129,7 +134,10 @@ fun DailyShareSheet(
                     OptionChip(
                         label = if (includeWeight) "⚖️ 含今日体重" else "⚖️ 附带体重",
                         selected = includeWeight,
-                        onClick = { includeWeight = !includeWeight }
+                        onClick = {
+                            includeWeight = !includeWeight
+                            statusNotice = null
+                        }
                     )
                 }
             }
@@ -168,6 +176,17 @@ fun DailyShareSheet(
                 }
             }
 
+            statusNotice?.let { (message, isSuccess) ->
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    text = message,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (isSuccess) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.error,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+
             Spacer(Modifier.height(16.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -181,10 +200,10 @@ fun DailyShareSheet(
                         scope.launch {
                             val ok = DailyShareHelper.saveToGallery(context, bmp, today)
                             busy = false
-                            onFeedback(
-                                if (ok) "已保存到相册 Pictures/KeepDay"
-                                else "保存相册失败，请检查存储权限"
-                            )
+                            val msg = if (ok) "已保存到相册 Pictures/KeepDay"
+                            else "保存相册失败，请检查存储权限"
+                            statusNotice = (if (ok) "✓ $msg" else msg) to ok
+                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                         }
                     },
                     shape = RoundedCornerShape(16.dp),
@@ -207,7 +226,9 @@ fun DailyShareSheet(
                             val ok = DailyShareHelper.shareBitmap(context, bmp, today)
                             busy = false
                             if (!ok) {
-                                onFeedback("没有找到可用的分享应用")
+                                val msg = "没有找到可用的分享应用"
+                                statusNotice = msg to false
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                             }
                         }
                     },
