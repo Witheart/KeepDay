@@ -53,15 +53,16 @@ object BirthdayEgg {
     fun isGregorianBirthday(date: LocalDate): Boolean =
         date.monthValue == MONTH && date.dayOfMonth == DAY
 
-    /** 农历十月二十六；device 上通过 android.icu 换算，异常时按不匹配处理。 */
+    /** 农历十月二十六（非闰月）；device 上通过 android.icu 换算，异常时按不匹配处理。 */
     fun isLunarBirthday(date: LocalDate): Boolean = runCatching {
         val calendar = android.icu.util.ChineseCalendar()
         calendar.time = java.util.Date.from(
             date.atTime(12, 0).atZone(ZoneId.systemDefault()).toInstant()
         )
+        val isLeapMonth = calendar.get(android.icu.util.ChineseCalendar.IS_LEAP_MONTH)
         val month = calendar.get(android.icu.util.ChineseCalendar.MONTH) + 1
         val day = calendar.get(android.icu.util.ChineseCalendar.DAY_OF_MONTH)
-        month == LUNAR_MONTH && day == LUNAR_DAY
+        isLeapMonth == 0 && month == LUNAR_MONTH && day == LUNAR_DAY
     }.getOrDefault(false)
 
     fun isBirthday(date: LocalDate): Boolean =
@@ -115,25 +116,6 @@ fun BirthdayCelebration(onFinished: () -> Unit) {
         onFinished()
     }
 
-    // 深色全屏动画期间把系统栏图标切成浅色，关闭后还原
-    val view = LocalView.current
-    DisposableEffect(view) {
-        val controller = runCatching {
-            val window = (view.parent as DialogWindowProvider).window
-            WindowCompat.getInsetsController(window, view)
-        }.getOrNull()
-        val previousStatus = controller?.isAppearanceLightStatusBars
-        val previousNav = controller?.isAppearanceLightNavigationBars
-        controller?.isAppearanceLightStatusBars = false
-        controller?.isAppearanceLightNavigationBars = false
-        onDispose {
-            if (controller != null) {
-                if (previousStatus != null) controller.isAppearanceLightStatusBars = previousStatus
-                if (previousNav != null) controller.isAppearanceLightNavigationBars = previousNav
-            }
-        }
-    }
-
     Dialog(
         onDismissRequest = onFinished,
         properties = DialogProperties(
@@ -141,6 +123,25 @@ fun BirthdayCelebration(onFinished: () -> Unit) {
             decorFitsSystemWindows = false
         )
     ) {
+        // 深色全屏动画期间把 Dialog 自己的系统栏图标切成浅色，关闭后还原
+        val view = LocalView.current
+        DisposableEffect(view) {
+            val controller = runCatching {
+                val window = (view.parent as DialogWindowProvider).window
+                WindowCompat.getInsetsController(window, view)
+            }.getOrNull()
+            val previousStatus = controller?.isAppearanceLightStatusBars
+            val previousNav = controller?.isAppearanceLightNavigationBars
+            controller?.isAppearanceLightStatusBars = false
+            controller?.isAppearanceLightNavigationBars = false
+            onDispose {
+                if (controller != null) {
+                    if (previousStatus != null) controller.isAppearanceLightStatusBars = previousStatus
+                    if (previousNav != null) controller.isAppearanceLightNavigationBars = previousNav
+                }
+            }
+        }
+
         val t = progress.value
         val overlayAlpha = fade(t, 0f, 0.10f) * (1f - fade(t, 0.90f, 1f))
         val nameAlpha = fade(t, 0.08f, 0.22f) * (1f - fade(t, 0.90f, 1f))

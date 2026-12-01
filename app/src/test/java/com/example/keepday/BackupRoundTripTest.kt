@@ -2,6 +2,8 @@ package com.example.keepday
 
 import com.example.keepday.data.BackupManager
 import com.example.keepday.data.HabitStore
+import com.example.keepday.data.SettingsStore
+import com.example.keepday.data.weight.WeightStore
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -16,6 +18,8 @@ class BackupRoundTripTest {
     @Before
     fun setUp() {
         HabitStore.clearAll()
+        WeightStore.clearAll()
+        SettingsStore.updateCalendarReminder(20, 0, created = false)
     }
 
     @Test
@@ -68,5 +72,42 @@ class BackupRoundTripTest {
         val result = BackupManager.importJson("not a json")
         assertFalse(result.success)
         assertEquals(1, HabitStore.habits.value.size)
+    }
+
+    @Test
+    fun `畸形习惯项会被拒绝且不会清空现有数据`() {
+        HabitStore.add("原有习惯", "🌙", 1)
+        val result = BackupManager.importJson("""{"app":"KeepDay","habits":[{"bad":1}]}""")
+        assertFalse(result.success)
+        assertEquals(1, HabitStore.habits.value.size)
+    }
+
+    @Test
+    fun `预览校验能准确统计习惯和体重记录数并拦截坏数据`() {
+        HabitStore.add("喝水", "💧", 0)
+        WeightStore.record(LocalDate.now(), 62.5f)
+        val json = BackupManager.exportJson()
+
+        val validPreview = BackupManager.inspect(json)
+        assertTrue(validPreview.valid)
+        assertEquals(1, validPreview.habitCount)
+        assertEquals(1, validPreview.weightCount)
+
+        val badPreview = BackupManager.inspect("""{"app":"KeepDay","habits":[{"id":""}]}""")
+        assertFalse(badPreview.valid)
+    }
+
+    @Test
+    fun `恢复备份保留提醒时间但重置本机日历创建标记`() {
+        HabitStore.add("喝水", "💧", 0)
+        SettingsStore.updateCalendarReminder(8, 30, created = true)
+        val backup = BackupManager.exportJson()
+
+        SettingsStore.updateCalendarReminder(20, 0, created = false)
+        val result = BackupManager.importJson(backup)
+        assertTrue(result.success)
+        assertEquals(8, SettingsStore.calendarReminder.value.hour)
+        assertEquals(30, SettingsStore.calendarReminder.value.minute)
+        assertFalse(SettingsStore.calendarReminder.value.created)
     }
 }

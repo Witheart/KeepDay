@@ -24,8 +24,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -75,8 +76,11 @@ fun WeightScreen(
     val todayEntry = WeightMath.entryAt(entries, today)
     val lastEntry = entries.maxByOrNull { it.epochDay }
     val streak = WeightMath.streakAt(entries, setting, today)
-    var windowDays by remember { mutableStateOf<Int?>(30) }
-    var month by remember { mutableStateOf(YearMonth.from(today)) }
+    // 用 Int 保存选择（-1 表示全部），支持旋转/重建后恢复
+    var windowDaysSaved by rememberSaveable { mutableIntStateOf(30) }
+    val windowDays: Int? = if (windowDaysSaved < 0) null else windowDaysSaved
+    var monthIndex by rememberSaveable { mutableIntStateOf(today.year * 12 + (today.monthValue - 1)) }
+    val month = YearMonth.of(monthIndex / 12, monthIndex % 12 + 1)
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -137,6 +141,27 @@ fun WeightScreen(
                     onAction = { onRecord(today) }
                 )
             }
+            if (setting.allowBackfill) {
+                item {
+                    SectionHeader(
+                        title = "月度记录",
+                        count = 0,
+                        trailing = "点日期可直接补录"
+                    )
+                }
+                item {
+                    WeightMonthCard(
+                        entries = entries,
+                        setting = setting,
+                        today = today,
+                        month = month,
+                        onMonthChange = { target ->
+                            monthIndex = target.year * 12 + (target.monthValue - 1)
+                        },
+                        onPickDate = onRecord
+                    )
+                }
+            }
         } else {
             item {
                 SectionHeader(
@@ -152,7 +177,10 @@ fun WeightScreen(
                 )
             }
             item {
-                WindowSelector(selected = windowDays, onSelect = { windowDays = it })
+                WindowSelector(
+                    selected = windowDays,
+                    onSelect = { windowDaysSaved = it ?: -1 }
+                )
             }
             item {
                 WeightChartCard(
@@ -175,7 +203,9 @@ fun WeightScreen(
                     setting = setting,
                     today = today,
                     month = month,
-                    onMonthChange = { month = it },
+                    onMonthChange = { target ->
+                        monthIndex = target.year * 12 + (target.monthValue - 1)
+                    },
                     onPickDate = onRecord
                 )
             }
@@ -327,8 +357,10 @@ private fun WeightChartCard(
     val windowStart = windowDays?.let { today.minusDays(it.toLong() - 1) }
         ?: entries.minByOrNull { it.epochDay }?.date
         ?: today
-    val visible = entries.filter { !it.date.isBefore(windowStart) }.sortedBy { it.epochDay }
-    val span = ChronoUnit.DAYS.between(windowStart, today).toInt().coerceAtLeast(1)
+    val visible = entries
+        .filter { !it.date.isBefore(windowStart) && !it.date.isAfter(today) }
+        .sortedBy { it.epochDay }
+    val rawSpan = ChronoUnit.DAYS.between(windowStart, today).toInt().coerceAtLeast(0)
 
     val primary = MaterialTheme.colorScheme.primary
     val secondary = MaterialTheme.colorScheme.secondary
@@ -386,22 +418,34 @@ private fun WeightChartCard(
                         .weight(1f)
                         .height(150.dp)
                 ) {
+                    val pad = 6.dp.toPx()
+                    val plotW = (size.width - pad * 2f).coerceAtLeast(1f)
+                    val plotH = (size.height - pad * 2f).coerceAtLeast(1f)
+                    val gridStroke = 1.dp.toPx()
+                    val goalStroke = 1.5.dp.toPx()
+                    val lineStroke = 2.5.dp.toPx()
+                    val dotOuterToday = 5.dp.toPx()
+                    val dotInnerToday = 3.2.dp.toPx()
+                    val dotOuter = 3.8.dp.toPx()
+                    val dotInner = 2.4.dp.toPx()
+
                     fun xOf(entry: WeightEntry): Float {
+                        if (rawSpan == 0) return size.width - pad
                         val offsetDays = ChronoUnit.DAYS.between(windowStart, entry.date).toFloat()
-                        return (offsetDays / span) * size.width
+                        return pad + (offsetDays / rawSpan) * plotW
                     }
 
                     fun yOf(kg: Float): Float =
-                        size.height - ((kg - lower) / (upper - lower)) * size.height
+                        pad + plotH - ((kg - lower) / (upper - lower)) * plotH
 
                     // 横向参考线
                     listOf(0f, 0.5f, 1f).forEach { fraction ->
-                        val y = size.height * fraction
+                        val y = pad + plotH * fraction
                         drawLine(
                             color = gridColor,
-                            start = Offset(0f, y),
-                            end = Offset(size.width, y),
-                            strokeWidth = 1f
+                            start = Offset(pad, y),
+                            end = Offset(size.width - pad, y),
+                            strokeWidth = gridStroke
                         )
                     }
 
@@ -409,9 +453,9 @@ private fun WeightChartCard(
                     goal?.let { goalKg ->
                         drawLine(
                             color = goalColor.copy(alpha = 0.8f),
-                            start = Offset(0f, yOf(goalKg)),
-                            end = Offset(size.width, yOf(goalKg)),
-                            strokeWidth = 2f,
+                            start = Offset(pad, yOf(goalKg)),
+                            end = Offset(size.width - pad, yOf(goalKg)),
+                            strokeWidth = goalStroke,
                             pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 10f))
                         )
                     }
@@ -424,14 +468,14 @@ private fun WeightChartCard(
                             val y = yOf(entry.kg)
                             if (index == 0) {
                                 linePath.moveTo(x, y)
-                                areaPath.moveTo(x, size.height)
+                                areaPath.moveTo(x, pad + plotH)
                                 areaPath.lineTo(x, y)
                             } else {
                                 linePath.lineTo(x, y)
                                 areaPath.lineTo(x, y)
                             }
                         }
-                        areaPath.lineTo(xOf(visible.last()), size.height)
+                        areaPath.lineTo(xOf(visible.last()), pad + plotH)
                         areaPath.close()
                         drawPath(
                             path = areaPath,
@@ -440,7 +484,7 @@ private fun WeightChartCard(
                         drawPath(
                             path = linePath,
                             brush = Brush.horizontalGradient(listOf(primary, secondary)),
-                            style = Stroke(width = 3f)
+                            style = Stroke(width = lineStroke)
                         )
                     }
 
@@ -449,12 +493,12 @@ private fun WeightChartCard(
                         val center = Offset(xOf(entry), yOf(entry.kg))
                         drawCircle(
                             color = Color.White,
-                            radius = if (isToday) 6f else 4.5f,
+                            radius = if (isToday) dotOuterToday else dotOuter,
                             center = center
                         )
                         drawCircle(
                             color = if (isToday) secondary else primary,
-                            radius = if (isToday) 4f else 3f,
+                            radius = if (isToday) dotInnerToday else dotInner,
                             center = center
                         )
                     }
@@ -552,19 +596,30 @@ private fun WeightStatsCard(
                         dateFormatter.format(it.date)
                 )
             }
+            stats.averageKg?.let { avgKg ->
+                StatLine(
+                    label = "平均体重",
+                    value = "${WeightUnits.format(WeightUnits.kgToJin(avgKg))} 斤"
+                )
+            }
             StatLine(label = "记录天数", value = "${stats.recordedDays} 天")
             StatLine(label = "连续记录", value = "$streak 天")
             StatLine(label = "最长连续", value = "${WeightMath.bestStreak(entries)} 天")
 
             val goal = setting.goalKg
             if (goal != null && latest != null) {
-                val diff = WeightUnits.kgToJin(latest.kg - goal)
+                val first = entries.minByOrNull { it.epochDay }
+                val diffJin = WeightUnits.kgToJin(latest.kg - goal)
+                val absDiff = kotlin.math.abs(diffJin)
+                val gainGoal = first != null && first.kg < goal
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    text = if (diff > 0.05f) {
-                        "距离目标还差 ${WeightUnits.format(diff)} 斤，继续加油"
-                    } else {
-                        "已经达成目标，比目标低 ${WeightUnits.format(-diff)} 斤 🎉"
+                    text = when {
+                        absDiff <= 0.05f -> "已达成目标体重 🎉"
+                        gainGoal && diffJin < 0f -> "距离目标还差 +${WeightUnits.format(-diffJin)} 斤，继续加油"
+                        gainGoal -> "已达成增重目标，比目标高 ${WeightUnits.format(diffJin)} 斤 🎉"
+                        diffJin > 0f -> "距离目标还差 ${WeightUnits.format(diffJin)} 斤，继续加油"
+                        else -> "已达成目标，比目标低 ${WeightUnits.format(-diffJin)} 斤 🎉"
                     },
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.primary
@@ -666,9 +721,11 @@ private fun WeightMonthCard(
                         Box(modifier = Modifier.weight(1f)) {
                             if (day != null) {
                                 val date = month.atDay(day)
+                                val entry = recordedDays[day]
                                 WeightDayCell(
                                     day = day,
-                                    recorded = recordedDays.containsKey(day),
+                                    recorded = entry != null,
+                                    backfilled = entry != null && entry.isBackfilled,
                                     isToday = date == today,
                                     enabled = WeightMath.canRecord(date, setting, today),
                                     onClick = { onPickDate(date) }
@@ -683,7 +740,7 @@ private fun WeightMonthCard(
             Spacer(Modifier.height(10.dp))
             Text(
                 text = if (setting.allowBackfill) {
-                    "本月已记录 ${recordedDays.size} 天 · 实心为已记录，点空白日期可补录"
+                    "本月已记录 ${recordedDays.size} 天 · 实心为当天记录，描边为补录"
                 } else {
                     "本月已记录 ${recordedDays.size} 天 · 已关闭补录，只能记今天"
                 },
@@ -698,6 +755,7 @@ private fun WeightMonthCard(
 private fun WeightDayCell(
     day: Int,
     recorded: Boolean,
+    backfilled: Boolean,
     isToday: Boolean,
     enabled: Boolean,
     onClick: () -> Unit
@@ -711,6 +769,10 @@ private fun WeightDayCell(
             .clip(shape)
             .then(
                 when {
+                    recorded && backfilled -> Modifier
+                        .background(accent.copy(alpha = 0.16f))
+                        .border(1.5.dp, accent, shape)
+
                     recorded -> Modifier.background(
                         Brush.linearGradient(
                             listOf(accent, MaterialTheme.colorScheme.secondary)
@@ -729,6 +791,7 @@ private fun WeightDayCell(
             style = MaterialTheme.typography.labelMedium,
             fontWeight = if (recorded || isToday) FontWeight.SemiBold else FontWeight.Normal,
             color = when {
+                recorded && backfilled -> accent
                 recorded -> Color.White
                 !enabled -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
                 isToday -> accent

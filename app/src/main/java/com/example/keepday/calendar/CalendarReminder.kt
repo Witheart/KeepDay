@@ -37,21 +37,40 @@ object CalendarReminder {
         ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
     }
 
-    /** 已存在的提醒事件 id，没有则返回 null。 */
-    fun existingEventId(context: Context): Long? {
-        if (!hasPermission(context)) return null
+    /** 查询所有由本应用创建的未删除提醒事件 id。 */
+    fun existingEventIds(context: Context): List<Long> {
+        if (!hasPermission(context)) return emptyList()
         return try {
+            val ids = mutableListOf<Long>()
             context.contentResolver.query(
                 CalendarContract.Events.CONTENT_URI,
                 arrayOf(CalendarContract.Events._ID),
-                "${CalendarContract.Events.DESCRIPTION} = ?",
+                "${CalendarContract.Events.DESCRIPTION} = ? AND ${CalendarContract.Events.DELETED} = 0",
                 arrayOf(MARKER),
                 null
-            )?.use { cursor -> if (cursor.moveToFirst()) cursor.getLong(0) else null }
+            )?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    ids += cursor.getLong(0)
+                }
+            }
+            ids
         } catch (t: Throwable) {
             Log.e(TAG, "query failed", t)
-            null
+            emptyList()
         }
+    }
+
+    /** 已存在的提醒事件 id，没有则返回 null。 */
+    fun existingEventId(context: Context): Long? = existingEventIds(context).firstOrNull()
+
+    private fun nextOccurrenceMillis(hour: Int, minute: Int): Long {
+        val targetTime = LocalTime.of(hour.coerceIn(0, 23), minute.coerceIn(0, 59))
+        val today = LocalDate.now()
+        val startDate = if (targetTime.isBefore(LocalTime.now())) today.plusDays(1) else today
+        return startDate.atTime(targetTime)
+            .atZone(ZoneId.systemDefault())
+            .toInstant()
+            .toEpochMilli()
     }
 
     /** 创建或更新每日提醒事件。 */
@@ -64,12 +83,7 @@ object CalendarReminder {
         }
         deleteExisting(context)
 
-        val start = LocalDate.now()
-            .atTime(LocalTime.of(hour.coerceIn(0, 23), minute.coerceIn(0, 59)))
-            .atZone(ZoneId.systemDefault())
-            .toInstant()
-            .toEpochMilli()
-        val end = start + DURATION_MINUTES * 60_000L
+        val start = nextOccurrenceMillis(hour, minute)
 
         return try {
             val values = ContentValues().apply {
@@ -77,7 +91,8 @@ object CalendarReminder {
                 put(CalendarContract.Events.TITLE, TITLE)
                 put(CalendarContract.Events.DESCRIPTION, MARKER)
                 put(CalendarContract.Events.DTSTART, start)
-                put(CalendarContract.Events.DTEND, end)
+                // Android CalendarProvider 规范要求重复事件使用 DURATION（与 DTEND 互斥）
+                put(CalendarContract.Events.DURATION, "PT${DURATION_MINUTES}M")
                 put(CalendarContract.Events.EVENT_TIMEZONE, TimeZone.getDefault().id)
                 put(CalendarContract.Events.RRULE, "FREQ=DAILY")
                 put(CalendarContract.Events.HAS_ALARM, 1)
@@ -103,13 +118,18 @@ object CalendarReminder {
 
     fun deleteExisting(context: Context): Boolean {
         if (!hasPermission(context)) return false
-        val id = existingEventId(context) ?: return false
+        val ids = existingEventIds(context)
+        if (ids.isEmpty()) return false
         return try {
-            context.contentResolver.delete(
-                ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, id),
-                null,
-                null
-            ) > 0
+            var deleted = 0
+            ids.forEach { id ->
+                deleted += context.contentResolver.delete(
+                    ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, id),
+                    null,
+                    null
+                )
+            }
+            deleted > 0
         } catch (t: Throwable) {
             Log.e(TAG, "delete failed", t)
             false
@@ -121,14 +141,11 @@ object CalendarReminder {
      * 由用户确认保存（预填标题、时间、每天重复）。
      */
     fun openInsertIntent(context: Context, hour: Int, minute: Int): Boolean {
-        val start = LocalDate.now()
-            .atTime(LocalTime.of(hour.coerceIn(0, 23), minute.coerceIn(0, 59)))
-            .atZone(ZoneId.systemDefault())
-            .toInstant()
-            .toEpochMilli()
+        val start = nextOccurrenceMillis(hour, minute)
         val intent = Intent(Intent.ACTION_INSERT).apply {
             data = CalendarContract.Events.CONTENT_URI
             putExtra(CalendarContract.Events.TITLE, TITLE)
+            putExtra(CalendarContract.Events.DESCRIPTION, MARKER)
             putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, start)
             putExtra(CalendarContract.EXTRA_EVENT_END_TIME, start + DURATION_MINUTES * 60_000L)
             putExtra(CalendarContract.Events.RRULE, "FREQ=DAILY")

@@ -3,6 +3,7 @@ package com.example.keepday.ui.stats
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,13 +15,20 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -30,6 +38,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.keepday.data.Habit
 import com.example.keepday.ui.components.EmojiBadge
@@ -54,7 +63,15 @@ fun StatsScreen(
     val todayRate = if (habits.isEmpty()) 0f else doneToday.toFloat() / habits.size
     val totalCheckIns = habits.sumOf { it.totalDays }
     val bestStreak = habits.maxOfOrNull { it.bestStreak } ?: 0
-    val yearStats = yearStats(habits, today.year)
+    val minYear = habits
+        .flatMap { it.days }
+        .minOrNull()
+        ?.let { LocalDate.ofEpochDay(it).year }
+        ?.coerceAtMost(today.year)
+        ?: today.year
+    var selectedYear by rememberSaveable { mutableIntStateOf(today.year) }
+    val activeYear = selectedYear.coerceIn(minYear, today.year)
+    val yearStats = yearStats(habits, activeYear)
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -98,9 +115,17 @@ fun StatsScreen(
                 )
             }
         } else {
-            item { SectionHeader(title = "${today.year} 年", count = 0, trailing = "年度概览") }
-            item { YearSummaryCard(yearStats = yearStats, year = today.year) }
-            item { MonthHeatmapCard(habits = habits, year = today.year) }
+            item {
+                YearSectionHeader(
+                    year = activeYear,
+                    canPrev = activeYear > minYear,
+                    canNext = activeYear < today.year,
+                    onPrev = { selectedYear = activeYear - 1 },
+                    onNext = { selectedYear = activeYear + 1 }
+                )
+            }
+            item { YearSummaryCard(yearStats = yearStats, year = activeYear) }
+            item { MonthHeatmapCard(habits = habits, year = activeYear) }
 
             item { SectionHeader(title = "最近 7 天", count = 0, trailing = "完成率趋势") }
             item { TrendCard(habits = habits, today = today) }
@@ -271,11 +296,66 @@ private fun YearStat(label: String, value: String) {
     }
 }
 
+@Composable
+private fun YearSectionHeader(
+    year: Int,
+    canPrev: Boolean,
+    canNext: Boolean,
+    onPrev: () -> Unit,
+    onNext: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp, bottom = 2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = "$year 年",
+            style = MaterialTheme.typography.titleLarge,
+            color = MaterialTheme.colorScheme.onBackground
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(
+            text = "年度概览",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(Modifier.weight(1f))
+        YearNavButton(text = "‹", enabled = canPrev, onClick = onPrev)
+        Spacer(Modifier.width(6.dp))
+        YearNavButton(text = "›", enabled = canNext, onClick = onNext)
+    }
+}
+
+@Composable
+private fun YearNavButton(text: String, enabled: Boolean, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .size(28.dp)
+            .clip(CircleShape)
+            .background(
+                if (enabled) MaterialTheme.colorScheme.surfaceVariant
+                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
+            )
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelMedium,
+            color = if (enabled) MaterialTheme.colorScheme.onSurfaceVariant
+            else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+        )
+    }
+}
+
 /** 一年的月度热力图：行是月份，列是日期，颜色深浅表示当天完成的习惯数。 */
 @Composable
 private fun MonthHeatmapCard(habits: List<Habit>, year: Int) {
-    val counts = dailyCounts(habits)
-    val maxCount = (counts.values.maxOrNull() ?: 1).coerceAtLeast(1)
+    val allCounts = dailyCounts(habits)
+    val yearCounts = allCounts.filterKeys { LocalDate.ofEpochDay(it).year == year }
+    val maxCount = (yearCounts.values.maxOrNull() ?: 1).coerceAtLeast(1)
     val emptyColor = MaterialTheme.colorScheme.surfaceVariant
     val baseColor = MaterialTheme.colorScheme.primary
 
@@ -302,7 +382,7 @@ private fun MonthHeatmapCard(habits: List<Habit>, year: Int) {
                             val color = if (day > days) {
                                 Color.Transparent
                             } else {
-                                val count = counts[LocalDate.of(year, month, day).toEpochDay()] ?: 0
+                                val count = yearCounts[LocalDate.of(year, month, day).toEpochDay()] ?: 0
                                 if (count == 0) emptyColor
                                 else baseColor.copy(alpha = 0.25f + 0.75f * (count.toFloat() / maxCount))
                             }
@@ -451,7 +531,9 @@ private fun TimeDistributionCard(habits: List<Habit>) {
                         text = "${counts[index]}",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.width(22.dp),
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.widthIn(min = 28.dp),
                         textAlign = TextAlign.End
                     )
                 }
@@ -480,9 +562,12 @@ private fun HabitRateRow(habit: Habit, today: LocalDate) {
                 Text(
                     text = habit.name,
                     style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurface
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
-                Spacer(Modifier.weight(1f))
+                Spacer(Modifier.width(8.dp))
                 Text(
                     text = "${(rate * 100).toInt()}%",
                     style = MaterialTheme.typography.labelMedium,

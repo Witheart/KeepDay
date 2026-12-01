@@ -14,6 +14,7 @@ import com.example.keepday.MainActivity
 import com.example.keepday.R
 import com.example.keepday.data.Habit
 import com.example.keepday.data.HabitStore
+import com.example.keepday.data.SettingsStore
 import java.time.LocalDate
 
 /**
@@ -21,6 +22,15 @@ import java.time.LocalDate
  * 每行习惯都可直接点击打卡；高度可自由拖动，行数会随高度自动增减。
  */
 class TodayWidgetProvider : AppWidgetProvider() {
+
+    override fun onReceive(context: Context, intent: Intent) {
+        super.onReceive(context, intent)
+        when (intent.action) {
+            Intent.ACTION_DATE_CHANGED,
+            Intent.ACTION_TIME_CHANGED,
+            Intent.ACTION_TIMEZONE_CHANGED -> updateAll(context)
+        }
+    }
 
     override fun onUpdate(
         context: Context,
@@ -91,12 +101,14 @@ class TodayWidgetProvider : AppWidgetProvider() {
 
         private fun buildViews(context: Context, appWidgetId: Int): RemoteViews {
             HabitStore.init(context)
+            SettingsStore.init(context)
             val today = LocalDate.now()
             // 组件刷新时也清算一次严格模式，避免用户长期不开 App 导致漏打状态滞后
             HabitStore.refreshStrict(today)
             val habits = HabitStore.habits.value
+            val pendingFirst = SettingsStore.pendingFirst.value
             val ordered = habits.sortedWith(
-                compareByDescending<Habit> { it.pinned }.thenBy { it.isDone(today) }
+                compareByDescending<Habit> { it.pinned }.thenBy { pendingFirst && it.isDone(today) }
             )
             val done = habits.count { it.isDone(today) }
             val visibleRows = rowCountFor(context, appWidgetId)
@@ -110,11 +122,26 @@ class TodayWidgetProvider : AppWidgetProvider() {
             views.setProgressBar(R.id.widget_progress, 100, percent, false)
 
             val empty = habits.isEmpty()
+            val overflow = (habits.size - visibleRows).coerceAtLeast(0)
             views.setViewVisibility(R.id.widget_empty, if (empty) View.VISIBLE else View.GONE)
-            views.setViewVisibility(
-                R.id.widget_hint,
-                if (empty || visibleRows <= 2) View.GONE else View.VISIBLE
-            )
+            when {
+                empty -> views.setViewVisibility(R.id.widget_hint, View.GONE)
+                overflow > 0 -> {
+                    views.setViewVisibility(R.id.widget_hint, View.VISIBLE)
+                    views.setTextViewText(
+                        R.id.widget_hint,
+                        if (visibleRows <= 2) "还有 $overflow 个" else "还有 $overflow 个 · 点行直接打卡 ›"
+                    )
+                }
+                visibleRows <= 2 -> views.setViewVisibility(R.id.widget_hint, View.GONE)
+                else -> {
+                    views.setViewVisibility(R.id.widget_hint, View.VISIBLE)
+                    views.setTextViewText(
+                        R.id.widget_hint,
+                        context.getString(R.string.widget_hint)
+                    )
+                }
+            }
 
             for (index in 0 until MAX_ROWS) {
                 val habit = ordered.getOrNull(index)

@@ -18,13 +18,16 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -61,7 +64,11 @@ fun HabitDetailScreen(
     modifier: Modifier = Modifier
 ) {
     val accent = accentOf(habit.accentIndex)
-    var month by remember(habit.id) { mutableStateOf(YearMonth.from(today)) }
+    var monthIndex by rememberSaveable(habit.id) {
+        mutableStateOf(today.year * 12 + (today.monthValue - 1))
+    }
+    val month = YearMonth.of(monthIndex / 12, monthIndex % 12 + 1)
+    var confirmUncheckDate by remember { mutableStateOf<LocalDate?>(null) }
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -117,8 +124,16 @@ fun HabitDetailScreen(
                 today = today,
                 month = month,
                 accent = accent,
-                onMonthChange = { month = it },
-                onToggleDate = onToggleDate
+                onMonthChange = { target ->
+                    monthIndex = target.year * 12 + (target.monthValue - 1)
+                },
+                onToggleDate = { date ->
+                    if (habit.strict && date.isBefore(today) && habit.isDone(date)) {
+                        confirmUncheckDate = date
+                    } else {
+                        onToggleDate(date)
+                    }
+                }
             )
         }
 
@@ -135,6 +150,47 @@ fun HabitDetailScreen(
                 textAlign = TextAlign.Center
             )
         }
+    }
+
+    confirmUncheckDate?.let { date ->
+        AlertDialog(
+            onDismissRequest = { confirmUncheckDate = null },
+            shape = RoundedCornerShape(24.dp),
+            containerColor = MaterialTheme.colorScheme.surface,
+            title = {
+                Text(
+                    text = "取消过去的打卡？",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            },
+            text = {
+                Text(
+                    text = "当前开启了严格模式，取消 ${date.monthValue} 月 ${date.dayOfMonth} 日的打卡会导致连续天数被判为断签清零。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmUncheckDate = null
+                        onToggleDate(date)
+                    }
+                ) {
+                    Text(
+                        text = "确认取消",
+                        color = MaterialTheme.colorScheme.error,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmUncheckDate = null }) {
+                    Text(text = "保留", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        )
     }
 }
 

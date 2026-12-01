@@ -14,7 +14,9 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
@@ -35,6 +37,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -48,6 +51,7 @@ private val timePresets = listOf(7 to 0, 8 to 0, 12 to 0, 20 to 0, 21 to 0, 22 t
 fun SettingsSheet(
     pendingFirst: Boolean,
     habitsCount: Int,
+    weightEntriesCount: Int,
     themeMode: ThemeMode,
     onThemeModeChange: (ThemeMode) -> Unit,
     calendarReminder: CalendarReminderSetting,
@@ -60,11 +64,18 @@ fun SettingsSheet(
     onClearAll: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val context = LocalContext.current
+    val versionName = remember(context) {
+        runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName
+        }.getOrNull().orEmpty().ifEmpty { "1.3.4" }
+    }
+    val hasAnyData = habitsCount > 0 || weightEntriesCount > 0
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var showClearConfirm by remember { mutableStateOf(false) }
     var showTimePicker by remember { mutableStateOf(false) }
-    var pendingHour by remember { mutableStateOf(calendarReminder.hour) }
-    var pendingMinute by remember { mutableStateOf(calendarReminder.minute) }
+    var pendingHour by remember(calendarReminder.hour) { mutableStateOf(calendarReminder.hour) }
+    var pendingMinute by remember(calendarReminder.minute) { mutableStateOf(calendarReminder.minute) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -74,6 +85,7 @@ fun SettingsSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
                 .padding(horizontal = 22.dp)
                 .padding(bottom = 24.dp)
@@ -251,8 +263,8 @@ fun SettingsSheet(
                 Column {
                     ActionRow(
                         title = "导出备份",
-                        subtitle = "把 $habitsCount 个习惯和全部记录保存成 JSON 文件",
-                        enabled = habitsCount > 0,
+                        subtitle = "把 $habitsCount 个习惯和 $weightEntriesCount 条体重记录保存成 JSON 文件",
+                        enabled = hasAnyData,
                         onClick = onExportBackup
                     )
                     RowDivider()
@@ -265,8 +277,8 @@ fun SettingsSheet(
                     RowDivider()
                     ActionRow(
                         title = "清空所有数据",
-                        subtitle = "当前有 $habitsCount 个习惯，删除后无法恢复",
-                        enabled = habitsCount > 0,
+                        subtitle = "当前有 $habitsCount 个习惯、$weightEntriesCount 条体重记录，删除后无法恢复",
+                        enabled = hasAnyData,
                         isDestructive = true,
                         onClick = { showClearConfirm = true }
                     )
@@ -275,7 +287,7 @@ fun SettingsSheet(
 
             Spacer(Modifier.height(20.dp))
             Text(
-                text = "KeepDay 1.3.4 · 所有数据仅保存在本机",
+                text = "KeepDay $versionName · 所有数据仅保存在本机",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.fillMaxWidth()
@@ -310,7 +322,7 @@ fun SettingsSheet(
             },
             text = {
                 Text(
-                    text = "所有习惯和打卡记录都会被删除，且无法恢复。",
+                    text = "所有习惯、打卡记录和体重记录都会被删除，且无法恢复。",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

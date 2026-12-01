@@ -129,4 +129,20 @@ class StrictModeRuleTest {
         )
         assertEquals(0, subject.streakAt(today))
     }
+
+    @Test
+    fun `老习惯中途开启严格模式不追溯历史漏打`() {
+        // 创建于 10 天前且中间漏过卡，今天才开启严格模式（strictSinceDay = today）
+        val subject = habit(
+            strict = true,
+            streakResetDay = null,
+            createdAt = today.minusDays(10),
+            doneDays = listOf(today.minusDays(2), today.minusDays(1))
+        ).copy(strictSinceDay = today.toEpochDay())
+
+        assertFalse(subject.strictResetDue(today))
+        assertEquals(2, subject.streakAt(today))
+        // 如果今天也漏了，明天才会判定断签
+        assertTrue(subject.strictResetDue(today.plusDays(1)))
+    }
 }

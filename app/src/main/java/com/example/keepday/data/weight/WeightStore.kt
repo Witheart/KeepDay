@@ -26,12 +26,24 @@ object WeightStore {
     private val _setting = MutableStateFlow(WeightSetting())
     val setting: StateFlow<WeightSetting> = _setting.asStateFlow()
 
+    /** 严格模式断签清零提示，界面消费后清除。 */
+    private val _resetNotice = MutableStateFlow(false)
+    val resetNotice: StateFlow<Boolean> = _resetNotice.asStateFlow()
+
+    data class ParsedWeight(
+        val setting: WeightSetting,
+        val entries: List<WeightEntry>
+    )
+
     fun init(context: Context) {
         if (prefs != null) return
         val storage = context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs = storage
-        decode(storage.getString(KEY_DATA, null))
+        parseJson(storage.getString(KEY_DATA, null))?.let { parsed ->
+            _setting.value = parsed.setting
+            _entries.value = parsed.entries
+        }
         refreshStrict()
     }
 
@@ -44,9 +56,9 @@ object WeightStore {
      * 记录某天体重。已有记录会被覆盖。
      * @return false 表示日期不合法（未来日期，或已关闭补录时的历史日期）。
      */
-    fun record(date: LocalDate, kg: Float): Boolean {
+    fun record(date: LocalDate, kg: Float, today: LocalDate = LocalDate.now()): Boolean {
         if (kg <= 0f) return false
-        if (!WeightMath.canRecord(date, _setting.value)) return false
+        if (!WeightMath.canRecord(date, _setting.value, today)) return false
         val day = date.toEpochDay()
         val updated = _entries.value.filterNot { it.epochDay == day } +
             WeightEntry(epochDay = day, kg = kg, recordedAt = System.currentTimeMillis())
@@ -54,20 +66,37 @@ object WeightStore {
         return true
     }
 
-    fun remove(date: LocalDate): Boolean {
+    fun remove(date: LocalDate, today: LocalDate = LocalDate.now()): Boolean =
+        removeEntry(date, today) != null
+
+    /** 删除指定日期的体重记录，返回被删除项以便撤销；受补录限制保护。 */
+    fun removeEntry(date: LocalDate, today: LocalDate = LocalDate.now()): WeightEntry? {
+        if (!WeightMath.canRecord(date, _setting.value, today)) return null
         val day = date.toEpochDay()
-        if (_entries.value.none { it.epochDay == day }) return false
+        val removed = _entries.value.firstOrNull { it.epochDay == day } ?: return null
         persistEntries(_entries.value.filterNot { it.epochDay == day })
-        return true
+        return removed
     }
 
-    fun updateStrict(strict: Boolean) {
+    /** 撤销删除。 */
+    fun restore(entry: WeightEntry) {
+        if (_entries.value.any { it.epochDay == entry.epochDay }) return
+        persistEntries((_entries.value + entry).sortedBy { it.epochDay })
+    }
+
+    fun updateStrict(strict: Boolean, today: LocalDate = LocalDate.now()) {
         val current = _setting.value
+        val newStrictSince = when {
+            strict && !current.strict -> today.toEpochDay()
+            strict && current.strict -> current.strictSinceDay
+            else -> null
+        }
         persistSetting(
             current.copy(
                 strict = strict,
-                // 关闭严格模式时清掉断签起点，重新开启时从今天算
-                streakResetDay = if (strict) current.streakResetDay else null
+                // 关闭严格模式时清掉断签起点；重新开启时从今天起算，保留已有连续记录
+                streakResetDay = if (strict && current.strict) current.streakResetDay else null,
+                strictSinceDay = newStrictSince
             )
         )
     }
@@ -87,16 +116,83 @@ object WeightStore {
     fun refreshStrict(today: LocalDate = LocalDate.now()) {
         if (WeightMath.strictResetDue(_entries.value, _setting.value, today)) {
             persistSetting(_setting.value.copy(streakResetDay = today.toEpochDay()))
+            _resetNotice.value = true
         }
+    }
+
+    fun consumeResetNotice() {
+        _resetNotice.value = false
+    }
+
+    fun clearAll() {
+        _entries.value = emptyList()
+        _setting.value = WeightSetting()
+        _resetNotice.value = false
+        save()
     }
 
     fun exportJson(): String = encode()
 
-    fun importJson(raw: String): Boolean {
-        val root = runCatching { JSONObject(raw) }.getOrNull() ?: return false
-        if (!root.has("entries")) return false
-        decode(raw)
+    /** 严格解析体重 JSON；格式不合法或关键字段缺失时返回 null，不修改当前内存状态。 */
+    fun parseJson(raw: String?): ParsedWeight? {
+        if (raw.isNullOrBlank()) return null
+        return runCatching {
+            val root = JSONObject(raw)
+            if (!root.has("entries")) return null
+            val settingJson = root.optJSONObject("setting")
+            val setting = if (settingJson != null) {
+                val goal = if (settingJson.has("goalKg") && !settingJson.isNull("goalKg")) {
+                    settingJson.getDouble("goalKg").toFloat().takeIf { it > 0f }
+                } else {
+                    null
+                }
+                val resetDay = if (settingJson.has("streakResetDay") && !settingJson.isNull("streakResetDay")) {
+                    settingJson.getLong("streakResetDay")
+                } else {
+                    null
+                }
+                val strictSince = if (settingJson.has("strictSinceDay") && !settingJson.isNull("strictSinceDay")) {
+                    settingJson.getLong("strictSinceDay")
+                } else {
+                    null
+                }
+                WeightSetting(
+                    strict = settingJson.optBoolean("strict", false),
+                    allowBackfill = settingJson.optBoolean("allowBackfill", true),
+                    goalKg = goal,
+                    streakResetDay = resetDay,
+                    strictSinceDay = strictSince,
+                    createdDay = settingJson.optLong("createdDay", LocalDate.now().toEpochDay())
+                )
+            } else {
+                WeightSetting()
+            }
+            val array = root.getJSONArray("entries")
+            val entries = (0 until array.length()).map { index ->
+                val item = array.getJSONObject(index)
+                val day = item.getLong("day")
+                val kg = item.getDouble("kg").toFloat()
+                require(kg > 0f) { "invalid weight kg" }
+                WeightEntry(
+                    epochDay = day,
+                    kg = kg,
+                    recordedAt = item.optLong("at", 0L)
+                )
+            }.sortedBy { it.epochDay }
+            ParsedWeight(setting = setting, entries = entries)
+        }.getOrNull()
+    }
+
+    fun applyParsed(parsed: ParsedWeight) {
+        _setting.value = parsed.setting
+        _entries.value = parsed.entries
+        _resetNotice.value = false
         save()
+    }
+
+    fun importJson(raw: String): Boolean {
+        val parsed = parseJson(raw) ?: return false
+        applyParsed(parsed)
         return true
     }
 
@@ -126,6 +222,7 @@ object WeightStore {
                 put("allowBackfill", setting.allowBackfill)
                 setting.goalKg?.let { put("goalKg", it.toDouble()) }
                 setting.streakResetDay?.let { put("streakResetDay", it) }
+                setting.strictSinceDay?.let { put("strictSinceDay", it) }
                 put("createdDay", setting.createdDay)
             }
         )
@@ -141,42 +238,5 @@ object WeightStore {
         }
         root.put("entries", array)
         return root.toString()
-    }
-
-    private fun decode(raw: String?) {
-        if (raw.isNullOrBlank()) return
-        runCatching {
-            val root = JSONObject(raw)
-            val settingJson = root.optJSONObject("setting")
-            if (settingJson != null) {
-                _setting.value = WeightSetting(
-                    strict = settingJson.optBoolean("strict", false),
-                    allowBackfill = settingJson.optBoolean("allowBackfill", true),
-                    goalKg = if (settingJson.has("goalKg")) {
-                        settingJson.optDouble("goalKg").toFloat()
-                    } else {
-                        null
-                    },
-                    streakResetDay = if (settingJson.has("streakResetDay")) {
-                        settingJson.optLong("streakResetDay")
-                    } else {
-                        null
-                    },
-                    createdDay = settingJson.optLong(
-                        "createdDay",
-                        LocalDate.now().toEpochDay()
-                    )
-                )
-            }
-            val array = root.optJSONArray("entries") ?: JSONArray()
-            _entries.value = (0 until array.length()).mapNotNull { index ->
-                val item = array.optJSONObject(index) ?: return@mapNotNull null
-                WeightEntry(
-                    epochDay = item.getLong("day"),
-                    kg = item.getDouble("kg").toFloat(),
-                    recordedAt = item.optLong("at", 0L)
-                )
-            }.sortedBy { it.epochDay }
-        }
     }
 }

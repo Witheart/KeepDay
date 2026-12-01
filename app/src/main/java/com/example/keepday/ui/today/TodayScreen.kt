@@ -73,6 +73,7 @@ fun TodayScreen(
     onEdit: (Habit) -> Unit,
     onDelete: (Habit) -> Unit,
     onAdd: () -> Unit,
+    onOpenShare: () -> Unit,
     onOpenSettings: () -> Unit,
     onTogglePin: (Habit) -> Unit,
     onMove: (Habit, Int) -> Unit,
@@ -96,7 +97,11 @@ fun TodayScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         item {
-            TopBar(onOpenSettings = onOpenSettings)
+            TopBar(
+                canShare = habits.isNotEmpty(),
+                onOpenShare = onOpenShare,
+                onOpenSettings = onOpenSettings
+            )
         }
         item {
             TodayHeader(
@@ -148,7 +153,11 @@ fun TodayScreen(
 }
 
 @Composable
-private fun TopBar(onOpenSettings: () -> Unit) {
+private fun TopBar(
+    canShare: Boolean,
+    onOpenShare: () -> Unit,
+    onOpenSettings: () -> Unit
+) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically
@@ -165,6 +174,24 @@ private fun TopBar(onOpenSettings: () -> Unit) {
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Spacer(Modifier.weight(1f))
+        if (canShare) {
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .clickable(onClick = onOpenShare)
+            ) {
+                Text(
+                    text = "↗ 分享今日",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+        }
         Box(
             modifier = Modifier
                 .size(36.dp)
@@ -361,18 +388,21 @@ private fun HabitCard(
             }
 
             Box(modifier = Modifier.align(Alignment.TopEnd)) {
-                Text(
-                    text = "⋯",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                Box(
                     modifier = Modifier
-                        .padding(top = 2.dp, end = 4.dp)
-                        .size(28.dp)
+                        .padding(top = 2.dp, end = 2.dp)
+                        .size(40.dp)
                         .clip(CircleShape)
-                        .clickable { menuExpanded = true }
-                        .padding(top = 2.dp),
-                    fontWeight = FontWeight.Bold
-                )
+                        .clickable { menuExpanded = true },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "⋯",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                        fontWeight = FontWeight.Bold
+                    )
+                }
                 DropdownMenu(
                     expanded = menuExpanded,
                     onDismissRequest = { menuExpanded = false },
@@ -492,6 +522,7 @@ private fun TodayScreenPreview() {
             onEdit = {},
             onDelete = {},
             onAdd = {},
+            onOpenShare = {},
             onOpenSettings = {},
             onTogglePin = {},
             onMove = { _, _ -> },

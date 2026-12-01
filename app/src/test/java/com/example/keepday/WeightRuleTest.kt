@@ -178,4 +178,28 @@ class WeightRuleTest {
         val normal = entry(today, 63.4f)
         assertFalse(normal.isBackfilled)
     }
+
+    @Test
+    fun `体重拆位四舍五入避免浮点边界丢一公斤`() {
+        assertEquals(70 to 0, WeightUnits.splitKgTenths(69.96f))
+        assertEquals(70 to 0, WeightUnits.splitKgTenths(69.99999f))
+        assertEquals(63 to 4, WeightUnits.splitKgTenths(63.4f))
+    }
+
+    @Test
+    fun `今天未记录时较昨天不会自己和自己比`() {
+        val entries = listOf(entry(today.minusDays(1), 64.0f))
+        assertNull(WeightMath.changeAgainstPrevious(entries, today, 1))
+    }
+
+    @Test
+    fun `体重中途开启严格模式不追溯开启前漏记`() {
+        val entries = listOf(entry(today.minusDays(1), 63.5f))
+        val midEnabled = setting(
+            strict = true,
+            createdDay = today.minusDays(20)
+        ).copy(strictSinceDay = today.toEpochDay())
+        assertFalse(WeightMath.strictResetDue(entries, midEnabled, today))
+        assertTrue(WeightMath.strictResetDue(entries, midEnabled, today.plusDays(1)))
+    }
 }

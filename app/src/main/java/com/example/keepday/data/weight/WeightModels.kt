@@ -3,6 +3,8 @@ package com.example.keepday.data.weight
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import java.util.Locale
+import kotlin.math.roundToInt
 
 /** 一条体重记录。内部统一用 kg 存储，展示时再换算成斤。 */
 data class WeightEntry(
@@ -26,6 +28,8 @@ data class WeightSetting(
     val goalKg: Float? = null,
     /** 连续记录天数的计数起点，断签后重置。 */
     val streakResetDay: Long? = null,
+    /** 严格模式最近一次生效的日期（epochDay），避免中途开启时误查历史漏记。 */
+    val strictSinceDay: Long? = null,
     /** 开始记录的日期，用于判断漏签范围。 */
     val createdDay: Long = LocalDate.now().toEpochDay()
 ) {
@@ -48,12 +52,18 @@ object WeightUnits {
 
     fun jinToKg(jin: Float): Float = jin / JIN_PER_KG
 
+    /** 把 kg 拆成 (整数部分, 小数一位)，先整体四舍五入到 0.1kg 避免浮点进位丢 1kg。 */
+    fun splitKgTenths(kg: Float, minKg: Int = 20, maxKg: Int = 300): Pair<Int, Int> {
+        val tenths = (kg * 10f).roundToInt().coerceIn(minKg * 10, maxKg * 10)
+        return (tenths / 10) to (tenths % 10)
+    }
+
     /** 保留一位小数，例如 "63.4"。 */
-    fun format(value: Float): String = String.format("%.1f", value)
+    fun format(value: Float): String = String.format(Locale.US, "%.1f", value)
 
     /** 带符号的差值，例如 "-0.4" / "+1.2"。 */
     fun formatDelta(value: Float): String {
-        val text = String.format("%.1f", kotlin.math.abs(value))
+        val text = String.format(Locale.US, "%.1f", kotlin.math.abs(value))
         return when {
             value > 0.05f -> "+$text"
             value < -0.05f -> "-$text"
@@ -99,7 +109,7 @@ object WeightMath {
         return best
     }
 
-    /** 严格模式：从计数起点到今天之前有一天没记录，就算断签。 */
+    /** 严格模式：从计数起点（或最近开启日）到今天之前有一天没记录，就算断签。 */
     fun strictResetDue(
         entries: Collection<WeightEntry>,
         setting: WeightSetting,
@@ -107,7 +117,8 @@ object WeightMath {
     ): Boolean {
         if (!setting.strict) return false
         val days = entries.mapTo(mutableSetOf()) { it.epochDay }
-        val start = setting.streakResetDay ?: setting.createdDay
+        val start = listOfNotNull(setting.streakResetDay, setting.strictSinceDay).maxOrNull()
+            ?: setting.createdDay
         val yesterday = today.minusDays(1).toEpochDay()
         if (start > yesterday) return false
         return (start..yesterday).any { it !in days }
@@ -150,16 +161,16 @@ object WeightMath {
         )
     }
 
-    /** 与 N 天前的记录相比（找不到就用窗口内最早的一条）。 */
+    /** 与 [daysAgo] 天前的记录相比；目标日不会早于或等于参照日，找不到参照日则返回 null。 */
     fun changeAgainstPrevious(
         entries: List<WeightEntry>,
         today: LocalDate,
         daysAgo: Int
     ): Float? {
         val target = entryAt(entries, today) ?: entries.maxByOrNull { it.epochDay } ?: return null
-        val reference = entries.firstOrNull {
-            it.epochDay == today.minusDays(daysAgo.toLong()).toEpochDay()
-        } ?: return null
+        val refEpochDay = today.minusDays(daysAgo.toLong()).toEpochDay()
+        if (target.epochDay <= refEpochDay) return null
+        val reference = entries.firstOrNull { it.epochDay == refEpochDay } ?: return null
         return WeightUnits.kgToJin(target.kg - reference.kg)
     }
 }

@@ -8,6 +8,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -32,12 +33,16 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -46,27 +51,38 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.keepday.calendar.CalendarReminder
 import com.example.keepday.data.BackupManager
 import com.example.keepday.data.Habit
 import com.example.keepday.data.HabitStore
 import com.example.keepday.data.SettingsStore
+import com.example.keepday.data.ThemeMode
+import com.example.keepday.data.TodayClock
 import com.example.keepday.data.weight.WeightMath
 import com.example.keepday.data.weight.WeightStore
 import com.example.keepday.ui.components.CelebrationOverlay
 import com.example.keepday.ui.detail.HabitDetailScreen
+import com.example.keepday.ui.editor.HabitEditorDialog
 import com.example.keepday.ui.egg.BirthdayCelebration
 import com.example.keepday.ui.egg.BirthdayEgg
-import com.example.keepday.ui.editor.HabitEditorDialog
 import com.example.keepday.ui.settings.SettingsSheet
+import com.example.keepday.ui.share.DailyShareSheet
 import com.example.keepday.ui.stats.StatsScreen
 import com.example.keepday.ui.today.TodayScreen
 import com.example.keepday.ui.weight.WeightInputSheet
 import com.example.keepday.ui.weight.WeightScreen
 import com.example.keepday.ui.weight.WeightSettingsSheet
 import com.example.keepday.widget.WidgetUpdater
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.time.LocalDate
+
+private const val MAX_BACKUP_BYTES = 5 * 1024 * 1024
 
 private enum class AppTab(val label: String, val glyph: String) {
     Today(label = "今日", glyph = "☀"),
@@ -77,43 +93,104 @@ private enum class AppTab(val label: String, val glyph: String) {
 @Composable
 fun KeepDayApp() {
     val habits by HabitStore.habits.collectAsState()
+    val habitResetNotices by HabitStore.resetNotices.collectAsState()
     val weightEntries by WeightStore.entries.collectAsState()
     val weightSetting by WeightStore.setting.collectAsState()
+    val weightResetNotice by WeightStore.resetNotice.collectAsState()
     val pendingFirst by SettingsStore.pendingFirst.collectAsState()
     val themeMode by SettingsStore.themeMode.collectAsState()
     val calendarReminder by SettingsStore.calendarReminder.collectAsState()
-    val today = LocalDate.now()
+    val today by TodayClock.today.collectAsState()
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
 
-    var tab by remember { mutableStateOf(AppTab.Today) }
-    var detailId by remember { mutableStateOf<String?>(null) }
-    var editorTarget by remember { mutableStateOf<Habit?>(null) }
-    var showEditor by remember { mutableStateOf(false) }
-    var showSettings by remember { mutableStateOf(false) }
-    var backfillTarget by remember { mutableStateOf<Habit?>(null) }
-    var weightInputDate by remember { mutableStateOf<LocalDate?>(null) }
-    var showWeightSettings by remember { mutableStateOf(false) }
+    var tabName by rememberSaveable { mutableStateOf(AppTab.Today.name) }
+    val tab = AppTab.entries.firstOrNull { it.name == tabName } ?: AppTab.Today
+    var detailId by rememberSaveable { mutableStateOf<String?>(null) }
+    var editorTargetId by rememberSaveable { mutableStateOf<String?>(null) }
+    var showEditor by rememberSaveable { mutableStateOf(false) }
+    var showSettings by rememberSaveable { mutableStateOf(false) }
+    var backfillTargetId by remember { mutableStateOf<String?>(null) }
+    var weightInputEpochDay by rememberSaveable { mutableStateOf<Long?>(null) }
+    var showWeightSettings by rememberSaveable { mutableStateOf(false) }
+    var showShareSheet by rememberSaveable { mutableStateOf(false) }
     var showBirthdayEgg by remember { mutableStateOf(false) }
+    var lastBirthdayEpochDay by rememberSaveable { mutableLongStateOf(Long.MIN_VALUE) }
 
-    // 生日彩蛋：国历 11-27 / 农历十月二十六，当天每次打开都播放
-    LaunchedEffect(Unit) {
-        if (BirthdayEgg.isBirthday(today)) {
+    var calendarPermissionGranted by remember {
+        mutableStateOf(CalendarReminder.hasPermission(context))
+    }
+
+    // 生日彩蛋：国历 11-27 / 农历十月二十六；跨天到生日或冷启动当天播放，旋转不重复触发
+    LaunchedEffect(today) {
+        val epoch = today.toEpochDay()
+        if (lastBirthdayEpochDay != epoch && BirthdayEgg.isBirthday(today)) {
+            lastBirthdayEpochDay = epoch
             showBirthdayEgg = true
         }
     }
 
-    fun applyCalendarReminder(hour: Int, minute: Int) {
-        if (CalendarReminder.createOrUpdate(context, hour, minute)) {
-            SettingsStore.updateCalendarReminder(hour, minute, true)
-            scope.launch {
-                snackbarHostState.showSnackbar("已在系统日历创建每天 $hour:${minute.toString().padStart(2, '0')} 的提醒")
+    // 消费严格模式断签通知，给用户明确反馈
+    LaunchedEffect(habitResetNotices) {
+        if (habitResetNotices.isNotEmpty()) {
+            val names = habitResetNotices.distinct().joinToString("、")
+            HabitStore.consumeResetNotices()
+            snackbarHostState.showSnackbar(
+                message = "严格模式断签：$names 连续天数已清零",
+                duration = SnackbarDuration.Long
+            )
+        }
+    }
+    LaunchedEffect(weightResetNotice) {
+        if (weightResetNotice) {
+            WeightStore.consumeResetNotice()
+            snackbarHostState.showSnackbar(
+                message = "体重严格模式断签，连续记录天数已清零",
+                duration = SnackbarDuration.Long
+            )
+        }
+    }
+
+    suspend fun syncCalendarWithSystem() {
+        val granted = CalendarReminder.hasPermission(context)
+        calendarPermissionGranted = granted
+        if (granted) {
+            val exists = withContext(Dispatchers.IO) {
+                CalendarReminder.existingEventId(context) != null
             }
-        } else {
-            // 没有可写日历或权限异常：退回到系统日历的新建事件界面，由用户确认
-            val opened = CalendarReminder.openInsertIntent(context, hour, minute)
-            scope.launch {
+            val current = SettingsStore.calendarReminder.value
+            if (exists != current.created) {
+                SettingsStore.updateCalendarReminder(current.hour, current.minute, exists)
+            }
+        }
+    }
+
+    // 每次回到前台对齐日历权限和系统日历里的真实事件状态
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                scope.launch { syncCalendarWithSystem() }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    fun applyCalendarReminder(hour: Int, minute: Int) {
+        scope.launch {
+            val created = withContext(Dispatchers.IO) {
+                CalendarReminder.createOrUpdate(context, hour, minute)
+            }
+            if (created) {
+                SettingsStore.updateCalendarReminder(hour, minute, true)
+                snackbarHostState.showSnackbar(
+                    "已在系统日历创建每天 $hour:${minute.toString().padStart(2, '0')} 的提醒"
+                )
+            } else {
+                // 没有可写日历或权限异常：退回到系统日历的新建事件界面，由用户确认
+                val opened = CalendarReminder.openInsertIntent(context, hour, minute)
                 snackbarHostState.showSnackbar(
                     if (opened) "请在日历页面确认保存这条每日提醒"
                     else "没有可用的日历应用"
@@ -127,6 +204,7 @@ fun KeepDayApp() {
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { result ->
         val granted = result.values.all { it }
+        calendarPermissionGranted = CalendarReminder.hasPermission(context)
         val time = pendingCalendarTime
         pendingCalendarTime = null
         when {
@@ -147,37 +225,36 @@ fun KeepDayApp() {
     }
 
     fun removeCalendarReminder() {
-        val removed = CalendarReminder.deleteExisting(context)
-        SettingsStore.updateCalendarReminder(calendarReminder.hour, calendarReminder.minute, false)
+        if (!CalendarReminder.hasPermission(context)) {
+            scope.launch {
+                snackbarHostState.showSnackbar("未授予日历权限，请在系统日历中手动删除或先授权")
+            }
+            return
+        }
         scope.launch {
+            val removed = withContext(Dispatchers.IO) {
+                CalendarReminder.deleteExisting(context)
+            }
+            SettingsStore.updateCalendarReminder(calendarReminder.hour, calendarReminder.minute, false)
             snackbarHostState.showSnackbar(if (removed) "已删除日历提醒" else "日历里没有找到提醒")
         }
     }
 
-    // 和系统日历对齐一次状态：用户可能在日历应用里手动删掉了事件
-    LaunchedEffect(Unit) {
-        if (CalendarReminder.hasPermission(context)) {
-            val exists = CalendarReminder.existingEventId(context) != null
-            if (exists != calendarReminder.created) {
-                SettingsStore.updateCalendarReminder(
-                    calendarReminder.hour, calendarReminder.minute, exists
-                )
-            }
-        }
-    }
-
-    var pendingImport by remember { mutableStateOf<String?>(null) }
+    var pendingImport by remember { mutableStateOf<Pair<String, BackupManager.BackupPreview>?>(null) }
 
     val exportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
     ) { uri ->
         if (uri != null) {
-            val ok = runCatching {
-                context.contentResolver.openOutputStream(uri)?.use { stream ->
-                    stream.write(BackupManager.exportJson().toByteArray(Charsets.UTF_8))
-                } ?: error("openOutputStream failed")
-            }.isSuccess
             scope.launch {
+                val payload = BackupManager.exportJson()
+                val ok = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openOutputStream(uri)?.use { stream ->
+                            stream.write(payload.toByteArray(Charsets.UTF_8))
+                        } ?: error("openOutputStream failed")
+                    }.isSuccess
+                }
                 snackbarHostState.showSnackbar(
                     if (ok) "备份已导出" else "导出失败，换个位置再试"
                 )
@@ -189,15 +266,45 @@ fun KeepDayApp() {
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            val text = runCatching {
-                context.contentResolver.openInputStream(uri)
-                    ?.bufferedReader()
-                    ?.use { it.readText() }
-            }.getOrNull()
-            if (text.isNullOrBlank()) {
-                scope.launch { snackbarHostState.showSnackbar("读取备份失败") }
-            } else {
-                pendingImport = text
+            scope.launch {
+                val readOutcome = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openInputStream(uri)?.use { input ->
+                            val buffer = ByteArray(8192)
+                            val out = ByteArrayOutputStream()
+                            var total = 0
+                            while (true) {
+                                val count = input.read(buffer)
+                                if (count <= 0) break
+                                total += count
+                                if (total > MAX_BACKUP_BYTES) {
+                                    return@runCatching "TOO_LARGE" to null
+                                }
+                                out.write(buffer, 0, count)
+                            }
+                            "OK" to out.toString(Charsets.UTF_8.name())
+                        } ?: ("FAIL" to null)
+                    }.getOrElse { "FAIL" to null }
+                }
+                when (readOutcome.first) {
+                    "TOO_LARGE" -> snackbarHostState.showSnackbar("备份文件过大，无法读取")
+                    "FAIL" -> snackbarHostState.showSnackbar("读取备份失败")
+                    else -> {
+                        val text = readOutcome.second
+                        if (text.isNullOrBlank()) {
+                            snackbarHostState.showSnackbar("备份文件内容为空")
+                        } else {
+                            val preview = BackupManager.inspect(text)
+                            if (!preview.valid) {
+                                snackbarHostState.showSnackbar(
+                                    preview.errorMessage ?: "备份文件格式无效"
+                                )
+                            } else {
+                                pendingImport = text to preview
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -218,36 +325,46 @@ fun KeepDayApp() {
         }
     }
 
-    // 当天全部完成时播放庆祝动画，只在状态翻转时触发
+    // 当天全部完成时播放庆祝动画：只在已完成数实际增加且变为全部完成时触发，删除未完成习惯不触发
     val doneToday = habits.count { it.isDone(today) }
     var celebrating by remember { mutableStateOf(false) }
-    // 首次进入如果已经全部完成，就直接视为"庆祝过了"，避免每次打开都放动画
     var celebrated by remember {
         mutableStateOf(habits.isNotEmpty() && doneToday == habits.size)
     }
+    var prevDoneToday by remember { mutableIntStateOf(doneToday) }
     LaunchedEffect(doneToday, habits.size) {
         val allDone = habits.isNotEmpty() && doneToday == habits.size
-        if (allDone && !celebrated) {
+        if (allDone && !celebrated && doneToday > prevDoneToday) {
             celebrated = true
             celebrating = true
         } else if (!allDone) {
             celebrated = false
         }
+        prevDoneToday = doneToday
     }
 
-    // 数据变化后刷新桌面小组件
-    LaunchedEffect(habits) {
+    // 数据或日期变化后刷新桌面小组件
+    LaunchedEffect(habits, today) {
         WidgetUpdater.updateAll(context)
     }
 
     val detailHabit = habits.firstOrNull { it.id == detailId }
+    val editorTarget = editorTargetId?.let { id -> habits.firstOrNull { it.id == id } }
+    val backfillTarget = backfillTargetId?.let { id -> habits.firstOrNull { it.id == id } }
+    val weightInputDate = weightInputEpochDay?.let { LocalDate.ofEpochDay(it) }
 
     // 返回键逐级回退：详情页 → 列表，其它 Tab → 今日，最后才退出应用
     BackHandler(enabled = detailHabit != null) {
         detailId = null
     }
     BackHandler(enabled = detailHabit == null && tab != AppTab.Today) {
-        tab = AppTab.Today
+        tabName = AppTab.Today.name
+    }
+
+    val isDarkTheme = when (themeMode) {
+        ThemeMode.SYSTEM -> isSystemInDarkTheme()
+        ThemeMode.LIGHT -> false
+        ThemeMode.DARK -> true
     }
 
     Scaffold(
@@ -256,14 +373,14 @@ fun KeepDayApp() {
         snackbarHost = { SnackbarHost(snackbarHostState) },
         bottomBar = {
             if (detailHabit == null) {
-                KeepDayBottomBar(current = tab, onSelect = { tab = it })
+                KeepDayBottomBar(current = tab, onSelect = { tabName = it.name })
             }
         },
         floatingActionButton = {
             if (detailHabit == null && tab == AppTab.Today) {
                 ExtendedFloatingActionButton(
                     onClick = {
-                        editorTarget = null
+                        editorTargetId = null
                         showEditor = true
                     },
                     containerColor = MaterialTheme.colorScheme.primary,
@@ -280,7 +397,7 @@ fun KeepDayApp() {
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            Crossfade(targetState = Triple(detailHabit?.id, tab, habits.size), label = "screen") { state ->
+            Crossfade(targetState = Pair(detailHabit?.id, tab), label = "screen") { state ->
                 val currentDetail = habits.firstOrNull { it.id == state.first }
                 when {
                     currentDetail != null -> HabitDetailScreen(
@@ -300,7 +417,7 @@ fun KeepDayApp() {
                             }
                         },
                         onEdit = {
-                            editorTarget = currentDetail
+                            editorTargetId = currentDetail.id
                             showEditor = true
                         },
                         onDelete = { deleteHabit(currentDetail) }
@@ -310,7 +427,7 @@ fun KeepDayApp() {
                         entries = weightEntries,
                         setting = weightSetting,
                         today = today,
-                        onRecord = { date -> weightInputDate = date },
+                        onRecord = { date -> weightInputEpochDay = date.toEpochDay() },
                         onOpenSettings = { showWeightSettings = true }
                     )
 
@@ -318,7 +435,7 @@ fun KeepDayApp() {
                         habits = habits,
                         today = today,
                         onAdd = {
-                            editorTarget = null
+                            editorTargetId = null
                             showEditor = true
                         }
                     )
@@ -326,23 +443,31 @@ fun KeepDayApp() {
                     else -> TodayScreen(
                         habits = habits,
                         today = today,
-                        onToggle = { habit -> HabitStore.toggle(habit.id) },
+                        onToggle = { habit -> HabitStore.toggle(habit.id, today) },
                         onOpenDetail = { habit -> detailId = habit.id },
                         onEdit = { habit ->
-                            editorTarget = habit
+                            editorTargetId = habit.id
                             showEditor = true
                         },
                         onDelete = { habit -> deleteHabit(habit) },
                         onAdd = {
-                            editorTarget = null
+                            editorTargetId = null
                             showEditor = true
                         },
+                        onOpenShare = { showShareSheet = true },
                         onOpenSettings = { showSettings = true },
                         onTogglePin = { habit -> HabitStore.togglePin(habit.id) },
-                        onMove = { habit, offset -> HabitStore.move(habit.id, offset) },
-                        onToggleBackfill = { habit -> backfillTarget = habit },
+                        onMove = { habit, offset ->
+                            HabitStore.move(
+                                id = habit.id,
+                                offset = offset,
+                                pendingFirst = pendingFirst,
+                                today = today
+                            )
+                        },
+                        onToggleBackfill = { habit -> backfillTargetId = habit.id },
                         onCompleteAll = {
-                            val completed = HabitStore.completeAllToday()
+                            val completed = HabitStore.completeAllToday(today)
                             if (completed > 0) {
                                 scope.launch {
                                     snackbarHostState.showSnackbar("已一键完成 $completed 个习惯")
@@ -369,7 +494,7 @@ fun KeepDayApp() {
                 val success = if (target == null) {
                     HabitStore.add(name, emoji, accentIndex, weekGoal, strict, allowBackfill)
                 } else {
-                    HabitStore.edit(target.id, name, emoji, accentIndex, weekGoal, strict)
+                    HabitStore.edit(target.id, name, emoji, accentIndex, weekGoal, strict, today)
                 }
                 if (success) showEditor = false
                 success
@@ -377,8 +502,7 @@ fun KeepDayApp() {
         )
     }
 
-    pendingImport?.let { raw ->
-        val count = BackupManager.peekHabitCount(raw)
+    pendingImport?.let { (raw, preview) ->
         AlertDialog(
             onDismissRequest = { pendingImport = null },
             shape = RoundedCornerShape(24.dp),
@@ -392,7 +516,8 @@ fun KeepDayApp() {
             },
             text = {
                 Text(
-                    text = "这份备份包含 $count 个习惯。恢复会覆盖当前所有习惯和记录，且无法撤销。",
+                    text = "这份备份包含 ${preview.habitCount} 个习惯、${preview.weightCount} 条体重记录。" +
+                        "恢复会覆盖当前所有数据，且无法撤销。",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -404,10 +529,14 @@ fun KeepDayApp() {
                         pendingImport = null
                         detailId = null
                         scope.launch {
-                            snackbarHostState.showSnackbar(
-                                if (result.success) "已恢复 ${result.habitCount} 个习惯"
-                                else result.message ?: "恢复失败"
-                            )
+                            if (result.success) {
+                                syncCalendarWithSystem()
+                                snackbarHostState.showSnackbar(
+                                    "已恢复 ${result.habitCount} 个习惯、${result.weightCount} 条体重记录"
+                                )
+                            } else {
+                                snackbarHostState.showSnackbar(result.message ?: "恢复失败")
+                            }
                         }
                     }
                 ) {
@@ -428,7 +557,7 @@ fun KeepDayApp() {
 
     backfillTarget?.let { habit ->
         AlertDialog(
-            onDismissRequest = { backfillTarget = null },
+            onDismissRequest = { backfillTargetId = null },
             shape = RoundedCornerShape(24.dp),
             containerColor = MaterialTheme.colorScheme.surface,
             title = {
@@ -450,7 +579,7 @@ fun KeepDayApp() {
                 TextButton(
                     onClick = {
                         HabitStore.toggleBackfill(habit.id)
-                        backfillTarget = null
+                        backfillTargetId = null
                         scope.launch { snackbarHostState.showSnackbar("已关闭「${habit.name}」的补卡") }
                     }
                 ) {
@@ -462,7 +591,7 @@ fun KeepDayApp() {
                 }
             },
             dismissButton = {
-                TextButton(onClick = { backfillTarget = null }) {
+                TextButton(onClick = { backfillTargetId = null }) {
                     Text(text = "取消", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
@@ -479,10 +608,10 @@ fun KeepDayApp() {
             today = today,
             existingKg = WeightMath.entryAt(weightEntries, date)?.kg,
             lastKg = weightEntries.maxByOrNull { it.epochDay }?.kg,
-            onDismiss = { weightInputDate = null },
+            onDismiss = { weightInputEpochDay = null },
             onSave = { kg ->
-                val saved = WeightStore.record(date, kg)
-                weightInputDate = null
+                val saved = WeightStore.record(date, kg, today)
+                weightInputEpochDay = null
                 scope.launch {
                     snackbarHostState.showSnackbar(
                         if (saved) {
@@ -492,6 +621,24 @@ fun KeepDayApp() {
                         }
                     )
                 }
+            },
+            onDelete = {
+                val removed = WeightStore.removeEntry(date, today)
+                weightInputEpochDay = null
+                scope.launch {
+                    if (removed == null) {
+                        snackbarHostState.showSnackbar("该日期的记录不允许删除")
+                    } else {
+                        val res = snackbarHostState.showSnackbar(
+                            message = "已删除 ${date.monthValue} 月 ${date.dayOfMonth} 日体重记录",
+                            actionLabel = "撤销",
+                            duration = SnackbarDuration.Short
+                        )
+                        if (res == SnackbarResult.ActionPerformed) {
+                            WeightStore.restore(removed)
+                        }
+                    }
+                }
             }
         )
     }
@@ -499,10 +646,24 @@ fun KeepDayApp() {
     if (showWeightSettings) {
         WeightSettingsSheet(
             setting = weightSetting,
-            onToggleStrict = { WeightStore.updateStrict(it) },
+            onToggleStrict = { WeightStore.updateStrict(it, today) },
             onDisableBackfill = { WeightStore.disableBackfill() },
             onUpdateGoal = { kg -> WeightStore.updateGoal(kg) },
             onDismiss = { showWeightSettings = false }
+        )
+    }
+
+    if (showShareSheet) {
+        val todayWeightKg = WeightMath.entryAt(weightEntries, today)?.kg
+        DailyShareSheet(
+            habits = habits,
+            today = today,
+            todayWeightKg = todayWeightKg,
+            initialDarkTheme = isDarkTheme,
+            onFeedback = { msg ->
+                scope.launch { snackbarHostState.showSnackbar(msg) }
+            },
+            onDismiss = { showShareSheet = false }
         )
     }
 
@@ -510,21 +671,23 @@ fun KeepDayApp() {
         SettingsSheet(
             pendingFirst = pendingFirst,
             habitsCount = habits.size,
+            weightEntriesCount = weightEntries.size,
             themeMode = themeMode,
             onThemeModeChange = { SettingsStore.updateThemeMode(it) },
             calendarReminder = calendarReminder,
-            calendarPermissionGranted = CalendarReminder.hasPermission(context),
+            calendarPermissionGranted = calendarPermissionGranted,
             onSetCalendarReminder = { hour, minute -> setCalendarReminder(hour, minute) },
             onRemoveCalendarReminder = { removeCalendarReminder() },
             onPendingFirstChange = { SettingsStore.updatePendingFirst(it) },
             onExportBackup = {
-                exportLauncher.launch("keepday-backup-${LocalDate.now()}.json")
+                exportLauncher.launch("keepday-backup-${TodayClock.refresh()}.json")
             },
             onImportBackup = {
                 importLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
             },
             onClearAll = {
                 HabitStore.clearAll()
+                WeightStore.clearAll()
                 detailId = null
             },
             onDismiss = { showSettings = false }

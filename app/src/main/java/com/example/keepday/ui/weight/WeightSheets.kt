@@ -6,10 +6,16 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -30,11 +36,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.example.keepday.data.weight.WeightSetting
 import com.example.keepday.data.weight.WeightUnits
 import java.time.LocalDate
-import kotlin.math.roundToInt
 
 private const val MIN_KG = 20
 private const val MAX_KG = 300
@@ -49,15 +56,15 @@ fun WeightInputSheet(
     existingKg: Float?,
     lastKg: Float?,
     onDismiss: () -> Unit,
-    onSave: (Float) -> Unit
+    onSave: (Float) -> Unit,
+    onDelete: (() -> Unit)? = null
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val base = existingKg ?: lastKg ?: DEFAULT_KG
-    val baseInt = base.toInt().coerceIn(MIN_KG, MAX_KG)
-    val baseDecimal = (base * 10).roundToInt().mod(10)
+    val (baseInt, baseDecimal) = WeightUnits.splitKgTenths(base, MIN_KG, MAX_KG)
 
-    var intPart by remember { mutableStateOf(baseInt) }
-    var decimalPart by remember { mutableStateOf(baseDecimal) }
+    var intPart by remember(date, existingKg) { mutableStateOf(baseInt) }
+    var decimalPart by remember(date, existingKg) { mutableStateOf(baseDecimal) }
     val isBackfill = date != today
     val value = intPart + decimalPart / 10f
 
@@ -69,6 +76,7 @@ fun WeightInputSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
                 .padding(horizontal = 22.dp)
                 .padding(bottom = 24.dp)
@@ -153,6 +161,19 @@ fun WeightInputSheet(
                     style = MaterialTheme.typography.titleMedium
                 )
             }
+            if (existingKg != null && onDelete != null) {
+                Spacer(Modifier.height(8.dp))
+                TextButton(
+                    onClick = onDelete,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "删除这条记录",
+                        color = MaterialTheme.colorScheme.error,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+            }
         }
     }
 }
@@ -168,8 +189,30 @@ fun WeightSettingsSheet(
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var goalText by remember {
+    var goalText by remember(setting.goalKg) {
         mutableStateOf(setting.goalKg?.let { WeightUnits.format(it) } ?: "")
+    }
+    var goalError by remember { mutableStateOf<String?>(null) }
+    var goalSavedNotice by remember { mutableStateOf<String?>(null) }
+    var confirmDisableBackfill by remember { mutableStateOf(false) }
+
+    fun saveGoal() {
+        val trimmed = goalText.trim()
+        if (trimmed.isEmpty()) {
+            goalError = null
+            onUpdateGoal(null)
+            goalSavedNotice = "已取消目标体重"
+            return
+        }
+        val kg = trimmed.toFloatOrNull()
+        if (kg == null || kg < MIN_KG || kg > MAX_KG) {
+            goalSavedNotice = null
+            goalError = "请输入 $MIN_KG ~ $MAX_KG kg 之间的数值"
+            return
+        }
+        goalError = null
+        onUpdateGoal(kg)
+        goalSavedNotice = "已保存目标：${WeightUnits.format(WeightUnits.kgToJin(kg))} 斤"
     }
 
     ModalBottomSheet(
@@ -180,6 +223,8 @@ fun WeightSettingsSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .imePadding()
                 .navigationBarsPadding()
                 .padding(horizontal = 22.dp)
                 .padding(bottom = 24.dp)
@@ -213,7 +258,7 @@ fun WeightSettingsSheet(
             ) {
                 Switch(
                     checked = setting.allowBackfill,
-                    onCheckedChange = { enable -> if (!enable) onDisableBackfill() },
+                    onCheckedChange = { enable -> if (!enable) confirmDisableBackfill = true },
                     colors = SwitchDefaults.colors(
                         checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
                         checkedTrackColor = MaterialTheme.colorScheme.primary
@@ -233,22 +278,23 @@ fun WeightSettingsSheet(
                     value = goalText,
                     onValueChange = { input ->
                         goalText = input.filter { it.isDigit() || it == '.' }.take(5)
+                        goalError = null
+                        goalSavedNotice = null
                     },
                     singleLine = true,
+                    isError = goalError != null,
                     placeholder = { Text("例如 60") },
                     suffix = { Text("kg", style = MaterialTheme.typography.labelMedium) },
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Decimal,
+                        imeAction = ImeAction.Done
+                    ),
+                    keyboardActions = KeyboardActions(onDone = { saveGoal() }),
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.weight(1f)
                 )
                 Spacer(Modifier.width(10.dp))
-                TextButton(
-                    onClick = {
-                        val kg = goalText.toFloatOrNull()
-                        onUpdateGoal(
-                            if (kg != null && kg >= MIN_KG && kg <= MAX_KG) kg else null
-                        )
-                    }
-                ) {
+                TextButton(onClick = { saveGoal() }) {
                     Text(
                         text = "保存",
                         color = MaterialTheme.colorScheme.primary,
@@ -256,7 +302,21 @@ fun WeightSettingsSheet(
                     )
                 }
             }
-            if (setting.goalKg != null) {
+            if (goalError != null) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = goalError.orEmpty(),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            } else if (goalSavedNotice != null) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = goalSavedNotice.orEmpty(),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            } else if (setting.goalKg != null) {
                 Spacer(Modifier.height(6.dp))
                 Text(
                     text = "当前目标：${WeightUnits.format(WeightUnits.kgToJin(setting.goalKg))} 斤，清空输入框可取消目标",
@@ -265,6 +325,47 @@ fun WeightSettingsSheet(
                 )
             }
         }
+    }
+
+    if (confirmDisableBackfill) {
+        AlertDialog(
+            onDismissRequest = { confirmDisableBackfill = false },
+            shape = RoundedCornerShape(24.dp),
+            containerColor = MaterialTheme.colorScheme.surface,
+            title = {
+                Text(
+                    text = "关闭体重补录",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            },
+            text = {
+                Text(
+                    text = "关闭后只能记录当天的体重，无法再补录或修改过去的日期，并且无法重新开启。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmDisableBackfill = false
+                        onDisableBackfill()
+                    }
+                ) {
+                    Text(
+                        text = "确认关闭",
+                        color = MaterialTheme.colorScheme.error,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDisableBackfill = false }) {
+                    Text(text = "取消", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        )
     }
 }
 

@@ -14,9 +14,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -71,6 +74,18 @@ fun HabitEditorDialog(
     var allowBackfill by remember { mutableStateOf(initial?.allowBackfill ?: true) }
     var error by remember { mutableStateOf<String?>(null) }
 
+    fun submitForm() {
+        val ok = onSubmit(
+            name,
+            emoji,
+            accentIndex,
+            if (strict) 7 else weekGoal,
+            strict,
+            allowBackfill
+        )
+        if (!ok) error = "名称不能为空，也不能和已有习惯重名"
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         shape = RoundedCornerShape(26.dp),
@@ -83,11 +98,11 @@ fun HabitEditorDialog(
             )
         },
         text = {
-            Column {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                 OutlinedTextField(
                     value = name,
                     onValueChange = {
-                        name = it
+                        name = it.take(30)
                         error = null
                     },
                     singleLine = true,
@@ -95,6 +110,7 @@ fun HabitEditorDialog(
                     placeholder = { Text("例如：早起喝一杯水") },
                     shape = RoundedCornerShape(14.dp),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { submitForm() }),
                     modifier = Modifier.fillMaxWidth()
                 )
                 if (error != null) {
@@ -251,19 +267,7 @@ fun HabitEditorDialog(
             }
         },
         confirmButton = {
-            TextButton(
-                onClick = {
-                    val ok = onSubmit(
-                        name,
-                        emoji,
-                        accentIndex,
-                        if (strict) 7 else weekGoal,
-                        strict,
-                        allowBackfill
-                    )
-                    if (!ok) error = "名称不能为空，也不能和已有习惯重名"
-                }
-            ) {
+            TextButton(onClick = { submitForm() }) {
                 Text(text = if (initial == null) "创建" else "保存", fontWeight = FontWeight.SemiBold)
             }
         },

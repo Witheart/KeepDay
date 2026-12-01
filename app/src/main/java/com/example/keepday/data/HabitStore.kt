@@ -62,6 +62,7 @@ object HabitStore {
             strict = strict,
             // 刚开启严格模式不算断签，只有真的漏打才会写入清零点
             streakResetDay = null,
+            strictSinceDay = if (strict) LocalDate.now().toEpochDay() else null,
             allowBackfill = allowBackfill
         )
         persist(_habits.value + habit)
@@ -75,7 +76,8 @@ object HabitStore {
         emoji: String,
         accentIndex: Int,
         weekGoal: Int,
-        strict: Boolean
+        strict: Boolean,
+        today: LocalDate = LocalDate.now()
     ): Boolean {
         val trimmed = name.trim()
         if (trimmed.isEmpty()) return false
@@ -85,14 +87,20 @@ object HabitStore {
                 if (habit.id != id) {
                     habit
                 } else {
+                    val newStrictSince = when {
+                        strict && !habit.strict -> today.toEpochDay()
+                        strict && habit.strict -> habit.strictSinceDay
+                        else -> null
+                    }
                     habit.copy(
                         name = trimmed,
                         emoji = emoji,
                         accentIndex = accentIndex,
                         weekGoal = weekGoal.coerceIn(1, 7),
                         strict = strict,
-                        // 关闭时清除断签点；新开启时保持"未断签"，已有的连续天数不受影响
-                        streakResetDay = if (strict && habit.strict) habit.streakResetDay else null
+                        // 关闭时清除断签点；新开启时保持"未断签"，已有的连续天数不受影响，并从今天起算严格检查
+                        streakResetDay = if (strict && habit.strict) habit.streakResetDay else null,
+                        strictSinceDay = newStrictSince
                     )
                 }
             }
@@ -125,22 +133,30 @@ object HabitStore {
     }
 
     /**
-     * 在同组（置顶 / 非置顶）内上下移动一格。
+     * 在同组内上下移动一格（当开启未完成优先时，只与同完成状态的相邻项交换，保证界面上立刻可见）。
      * @param offset -1 上移，+1 下移。
      */
-    fun move(id: String, offset: Int) {
+    fun move(
+        id: String,
+        offset: Int,
+        pendingFirst: Boolean = false,
+        today: LocalDate = LocalDate.now()
+    ) {
+        if (offset == 0) return
         val list = _habits.value.toMutableList()
         val from = list.indexOfFirst { it.id == id }
         if (from < 0) return
-        val pinned = list[from].pinned
+        val target = list[from]
+        val targetDone = target.isDone(today)
         var to = from + offset
-        // 只与同组的相邻项交换，避免一次移动跨过置顶分界线
-        while (to in list.indices && list[to].pinned != pinned) {
+        // 只与同组（置顶状态相同，且开启未完成优先时完成状态也相同）的相邻项交换
+        while (to in list.indices &&
+            (list[to].pinned != target.pinned || (pendingFirst && list[to].isDone(today) != targetDone))
+        ) {
             to += offset
         }
         if (to !in list.indices) return
-        val item = list.removeAt(from)
-        list.add(to, item)
+        java.util.Collections.swap(list, from, to)
         persist(list)
     }
 
@@ -243,12 +259,23 @@ object HabitStore {
     /** 导出全部习惯（JSON 数组字符串），供备份使用。 */
     fun exportHabitsJson(): String = encode(_habits.value)
 
+    /** 严格解析备份里的习惯数组，任一项缺失关键字段或格式错误时返回 null。 */
+    fun parseHabitsJson(json: String): List<Habit>? {
+        val trimmed = json.trim()
+        if (!trimmed.startsWith("[")) return null
+        return decodeStrict(trimmed)
+    }
+
+    /** 替换全部习惯并持久化。 */
+    fun replaceAll(habits: List<Habit>) {
+        persist(habits)
+        _resetNotices.value = emptyList()
+    }
+
     /** 从备份恢复；格式非法时返回 false 且不改动现有数据。 */
     fun importHabitsJson(json: String): Boolean {
-        val trimmed = json.trim()
-        if (!trimmed.startsWith("[")) return false
-        val array = runCatching { JSONArray(trimmed) }.getOrNull() ?: return false
-        persist(decode(array.toString()))
+        val parsed = parseHabitsJson(json) ?: return false
+        replaceAll(parsed)
         return true
     }
 
@@ -272,6 +299,7 @@ object HabitStore {
             item.put("pinned", habit.pinned)
             item.put("strict", habit.strict)
             habit.streakResetDay?.let { item.put("streakResetDay", it) }
+            habit.strictSinceDay?.let { item.put("strictSinceDay", it) }
             item.put("allowBackfill", habit.allowBackfill)
             item.put("createdAt", habit.createdAt)
             val days = JSONArray()
@@ -287,39 +315,56 @@ object HabitStore {
 
     private fun decode(raw: String?): List<Habit> {
         if (raw.isNullOrBlank()) return emptyList()
-        return runCatching {
-            val array = JSONArray(raw)
-            (0 until array.length()).map { index ->
-                val item = array.getJSONObject(index)
-                val daysJson = item.optJSONArray("days") ?: JSONArray()
-                val days = buildSet {
-                    for (dayIndex in 0 until daysJson.length()) {
-                        add(daysJson.getLong(dayIndex))
-                    }
-                }
-                val timesJson = item.optJSONObject("dayTimes")
-                val dayTimes = buildMap {
-                    timesJson?.keys()?.forEach { key ->
-                        key.toLongOrNull()?.let { day -> put(day, timesJson.optLong(key)) }
-                    }
-                }
-                Habit(
-                    id = item.getString("id"),
-                    name = item.getString("name"),
-                    emoji = item.optString("emoji", "✅"),
-                    accentIndex = item.optInt("accentIndex", 0),
-                    weekGoal = item.optInt("weekGoal", 7),
-                    pinned = item.optBoolean("pinned", false),
-                    strict = item.optBoolean("strict", false),
-                    // 旧版本的 strictSince 是"生效日"而非"断签日"，升级时丢弃，
-                    // 避免历史数据被误判成断签
-                    streakResetDay = if (item.has("streakResetDay")) item.optLong("streakResetDay") else null,
-                    allowBackfill = item.optBoolean("allowBackfill", true),
-                    createdAt = item.optLong("createdAt", 0L),
-                    days = days,
-                    dayTimes = dayTimes
-                )
-            }
-        }.getOrDefault(emptyList())
+        return decodeStrict(raw).orEmpty()
     }
+
+    private fun decodeStrict(raw: String): List<Habit>? = runCatching {
+        val array = JSONArray(raw)
+        val now = System.currentTimeMillis()
+        (0 until array.length()).map { index ->
+            val item = array.getJSONObject(index)
+            val id = item.getString("id").trim()
+            val name = item.getString("name").trim()
+            require(id.isNotEmpty() && name.isNotEmpty()) { "invalid habit id or name" }
+
+            val daysJson = item.optJSONArray("days") ?: JSONArray()
+            val days = buildSet {
+                for (dayIndex in 0 until daysJson.length()) {
+                    add(daysJson.getLong(dayIndex))
+                }
+            }
+            val timesJson = item.optJSONObject("dayTimes")
+            val dayTimes = buildMap {
+                timesJson?.keys()?.forEach { key ->
+                    key.toLongOrNull()?.let { day -> put(day, timesJson.getLong(key)) }
+                }
+            }
+            val rawCreatedAt = item.optLong("createdAt", 0L)
+            Habit(
+                id = id,
+                name = name,
+                emoji = item.optString("emoji", "✅"),
+                accentIndex = item.optInt("accentIndex", 0),
+                weekGoal = item.optInt("weekGoal", 7).coerceIn(1, 7),
+                pinned = item.optBoolean("pinned", false),
+                strict = item.optBoolean("strict", false),
+                // 旧版本的 strictSince 是"生效日"而非"断签日"，升级时丢弃，
+                // 避免历史数据被误判成断签
+                streakResetDay = if (item.has("streakResetDay") && !item.isNull("streakResetDay")) {
+                    item.getLong("streakResetDay")
+                } else {
+                    null
+                },
+                strictSinceDay = if (item.has("strictSinceDay") && !item.isNull("strictSinceDay")) {
+                    item.getLong("strictSinceDay")
+                } else {
+                    null
+                },
+                allowBackfill = item.optBoolean("allowBackfill", true),
+                createdAt = if (rawCreatedAt > 0L) rawCreatedAt else now,
+                days = days,
+                dayTimes = dayTimes
+            )
+        }
+    }.getOrNull()
 }

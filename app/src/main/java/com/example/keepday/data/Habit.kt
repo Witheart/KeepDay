@@ -15,6 +15,7 @@ import java.time.temporal.TemporalAdjusters
  * @param strict 严格模式：必须每天打卡，漏打一天"连续天数"清零（打卡历史仍然保留）。
  * @param streakResetDay 断签发生的日期（epochDay）。只有真正漏打过才会被设置，
  *                       用来把断签之前的记录排除在连续天数之外；从未断签时为 null。
+ * @param strictSinceDay 严格模式最近一次生效的日期（epochDay），避免中途开启时误查历史漏打。
  * @param allowBackfill 是否允许补卡。创建时选择关闭后不可再开启。
  * @param days 已打卡的日期，用 [LocalDate.toEpochDay] 存储，便于排序与比较。
  * @param dayTimes 每个打卡日对应的打卡时刻（毫秒时间戳），用于统计与年度回顾。
@@ -28,6 +29,7 @@ data class Habit(
     val pinned: Boolean = false,
     val strict: Boolean = false,
     val streakResetDay: Long? = null,
+    val strictSinceDay: Long? = null,
     val allowBackfill: Boolean = true,
     val createdAt: Long = System.currentTimeMillis(),
     val days: Set<Long> = emptySet(),
@@ -120,12 +122,13 @@ data class Habit(
         (weekDoneCount(today).toFloat() / effectiveWeekGoal).coerceIn(0f, 1f)
 
     /**
-     * 严格模式下是否该清零：从生效日（未设置则用创建日）到今天之前，
+     * 严格模式下是否该清零：从生效日（或上次断签日，未设置则用创建日）到今天之前，
      * 只要有任意一天没打卡就判定断签。
      */
     fun strictResetDue(today: LocalDate = LocalDate.now()): Boolean {
         if (!strict) return false
-        val since = streakResetDay ?: createdDate.toEpochDay()
+        val since = listOfNotNull(streakResetDay, strictSinceDay).maxOrNull()
+            ?: createdDate.toEpochDay()
         val yesterday = today.minusDays(1).toEpochDay()
         if (since > yesterday) return false
         return (since..yesterday).any { day -> day !in days }
